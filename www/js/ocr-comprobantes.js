@@ -81,16 +81,53 @@ function candidatosFecha(t) {
 }
 
 // Fecha del comprobante en YYYY-MM-DD; si no se encuentra una válida, la de hoy.
-export function extraerFecha(texto) {
+// Sin año ("30/11", "30 nov", "30 de noviembre"): el año actual, o el anterior si quedaría en el futuro.
+function candidatosSinAnio(t, limite) {
+  const out = [];
+  const y = new Date().getFullYear();
+  const add = (i, d, m) => {
+    const f = fechaValida(d, m, y);
+    const g = f && f > limite ? fechaValida(d, m, y - 1) : f;
+    if (g) out.push([i, g]);
+  };
+  for (const m of t.matchAll(/(?<![\d/.\-])(\d{1,2})[/\-](\d{1,2})(?![\d/.\-])/g)) add(m.index, m[1], m[2]);
+  for (const m of t.matchAll(/(?<!\d)(\d{1,2})\s*(?:de|\/|-|\.)?\s*([a-z]{3,10})\b\.?(?!\s*(?:del?\s+|[/\-,]\s*)?\d)/g)) { const mes = mesNumero(m[2]); if (mes) add(m.index, m[1], mes); }
+  return out;
+}
+
+// Fecha del comprobante en YYYY-MM-DD, o null si no aparece ninguna válida.
+export function buscarFecha(texto) {
   const t = limpiarTextoFecha(texto);
   const manana = new Date(Date.now() + 864e5);
   const limite = `${manana.getFullYear()}-${pad(manana.getMonth() + 1)}-${pad(manana.getDate())}`;
-  const cand = candidatosFecha(t).filter(([, f]) => f <= limite); // un comprobante no es del futuro
-  if (!cand.length) return hoyIso();
+  let cand = candidatosFecha(t).filter(([, f]) => f <= limite); // un comprobante no es del futuro
+  if (!cand.length) cand = candidatosSinAnio(t, limite);
+  if (!cand.length) return null;
   // Preferir la que sigue a la palabra "fecha"; si no, la primera del texto.
   const etq = [...t.matchAll(/fecha/g)].map((m) => m.index);
   const cerca = cand.filter(([i]) => etq.some((e) => i > e && i - e < 40));
   return (cerca.length ? cerca : cand).sort((a, b) => a[0] - b[0])[0][1];
+}
+
+// Igual que buscarFecha, pero si no encuentra ninguna devuelve la de hoy.
+export function extraerFecha(texto) {
+  return buscarFecha(texto) || hoyIso();
+}
+
+// Glosa / concepto / motivo de la transferencia → descripción del movimiento.
+const ETQ_GLOSA = ['glosa', 'concepto', 'motivo', 'descripcion', 'detalle', 'referencia del pago', 'mensaje', 'nota'];
+export function extraerGlosa(texto) {
+  const lineas = String(texto ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let i = 0; i < lineas.length; i++) {
+    const l = sinTildes(lineas[i]).toLowerCase();
+    const etq = ETQ_GLOSA.find((e) => l.startsWith(e) && !/[a-z]/.test(l.charAt(e.length)));
+    if (!etq) continue;
+    let v = lineas[i].slice(etq.length).replace(/^[\s:.\-]+/, '');
+    if ((v.match(/[a-záéíóúñ]/gi) || []).length < 3) v = lineas[i + 1] || '';
+    v = v.replace(/\s+/g, ' ').trim();
+    if ((v.match(/[a-záéíóúñ]/gi) || []).length >= 3 && !/^(bs|bob)\b/i.test(v)) return v.slice(0, 120);
+  }
+  return '';
 }
 
 const ETQ_BENEF = [
@@ -117,7 +154,8 @@ export function extraerBeneficiario(texto) {
 }
 
 export function analizarComprobante(texto) {
-  return { monto: extraerMonto(texto), fecha: extraerFecha(texto), beneficiario: extraerBeneficiario(texto) };
+  const fecha = buscarFecha(texto);
+  return { monto: extraerMonto(texto), fecha: fecha || hoyIso(), fechaDetectada: !!fecha, glosa: extraerGlosa(texto), beneficiario: extraerBeneficiario(texto) };
 }
 
 /* ---------- Memoria: beneficiario normalizado → { etiquetaId, proyectoId, cuentaId } ---------- */
@@ -199,9 +237,20 @@ export function buscarGasto(claves) {
 }
 
 // Upsert: relee lo guardado y solo cambia las claves de este beneficiario.
-export function recordarGasto(claves, { etiqueta, cuentaId, proyectoId }) {
+export function recordarGasto(claves, { etiqueta, cuentaId, proyectoId, descripcion }) {
   if (!claves?.length || !etiqueta) return;
   const mem = leerMemoria();
-  for (const k of claves) mem[k] = { ...(mem[k] || {}), etiquetaId: etiqueta, proyectoId: proyectoId || null, cuentaId: cuentaId || null };
+  for (const k of claves) {
+    mem[k] = { ...(mem[k] || {}), etiquetaId: etiqueta, proyectoId: proyectoId || null, cuentaId: cuentaId || null };
+    if (descripcion) mem[k].descripcion = descripcion;
+  }
   try { localStorage.setItem(CLAVE, JSON.stringify(mem)); } catch {}
+}
+
+// Al unir etiquetas: los beneficiarios que apuntaban a una etiqueta unida pasan a la nueva (upsert, sin borrar nada).
+export function renombrarEtiquetaEnMemoria(origenes, destino) {
+  const mem = leerMemoria();
+  let cambio = false;
+  for (const v of Object.values(mem)) if (origenes.includes(v.etiquetaId)) { v.etiquetaId = destino; cambio = true; }
+  if (cambio) try { localStorage.setItem(CLAVE, JSON.stringify(mem)); } catch {}
 }

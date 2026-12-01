@@ -3,7 +3,7 @@ import { PALETA, esc, money, num, signed, parseMonto, today, isoDate, mesNombre,
 import { pieChart } from './pie.js';
 import { I, iconCuenta } from './icons.js';
 import { createLocalBackend } from './local-backend.js';
-import { analizarComprobante, clavesBeneficiario, clavesV111, buscarGasto, recordarGasto } from './ocr-comprobantes.js';
+import { analizarComprobante, clavesBeneficiario, clavesV111, buscarGasto, recordarGasto, renombrarEtiquetaEnMemoria } from './ocr-comprobantes.js';
 
 /* ---------- Valores por defecto ---------- */
 const ETIQUETAS_DEF = {
@@ -111,7 +111,11 @@ async function boot() {
     if (u) { subscribe(); renderShell(); if (S.comprobantePendiente) { const b = S.comprobantePendiente; S.comprobantePendiente = null; leerComprobante(b); } } else { renderLogin(); }
   });
   revisarCompartido();
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(revisarCompartido, 300); });
+  const alVolver = () => setTimeout(revisarCompartido, 300);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') alVolver(); });
+  document.addEventListener('resume', alVolver);
+  window.addEventListener('focus', alVolver);
+  ajustarVisor();
   if ('serviceWorker' in navigator && location.protocol === 'https:' && location.hostname !== 'localhost') {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
@@ -136,7 +140,13 @@ function subscribe() {
 }
 
 let raf = 0;
-function schedule() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; renderView(); }); }
+// Con una hoja abierta no se redibuja la pantalla de atrás (con cientos de movimientos se trababa al escribir);
+// se redibuja al cerrarla.
+let renderPendiente = false;
+function schedule() {
+  if (sheetOpen) { renderPendiente = true; return; }
+  if (!raf) raf = requestAnimationFrame(() => { raf = 0; renderView(); });
+}
 
 /* ---------- Pantalla de acceso ---------- */
 function renderLogin(modo = 'entrar', msg = '') {
@@ -548,9 +558,14 @@ function vProyecto(id) {
 function vAjustes() {
   const a = ajustes();
   const imp = importados();
+  const usos = usoTotalEtiquetas();
+  const grupos = gruposParecidos();
+  const todas = [...usos.keys(), ...Object.values(a.etiquetas).flat()].filter((e, i, l) => e && l.indexOf(e) === i).sort((x, y) => x.localeCompare(y));
+  const opt = (e) => `<option value="${esc(e)}">${esc(e)}${usos.get(e) ? ` (${usos.get(e)})` : ''}</option>`;
+  const ultima = leerUltimaUnion();
   const grupo = (k, t, desc) => `
     <div class="etq-group"><h3>${t}</h3><p class="muted small">${desc}</p>
-      <div class="chips">${a.etiquetas[k].map((e, i) => `<span class="chip etq">${esc(e)}<button aria-label="Quitar ${esc(e)}" data-deletq="${k}:${i}">${I.cerrar}</button></span>`).join('')}</div>
+      <div class="chips">${a.etiquetas[k].map((e, i) => `<span class="chip etq">${esc(e)}${usos.get(e) ? `<small>${usos.get(e)}</small>` : ''}<button aria-label="Quitar ${esc(e)}" data-deletq="${k}:${i}">${I.cerrar}</button></span>`).join('')}</div>
       <form class="inline-add" data-addetq="${k}"><input id="etq-${k}" placeholder="Nueva etiqueta" maxlength="40"><button class="btn small" type="submit">Agregar</button></form>
     </div>`;
   return `
@@ -566,7 +581,21 @@ function vAjustes() {
       ${grupo('gasto', 'Gastos generales', 'Para gastos del día a día que no son de una obra.')}
       ${grupo('proyecto', 'Gastos de obra', 'Aparecen cuando el gasto pertenece a un proyecto.')}
       ${grupo('ingreso', 'Ingresos', 'Para el dinero que entra.')}
-      <p class="muted small">Quitar una etiqueta no borra los movimientos que ya la usan.</p>
+      <p class="muted small">Quitar una etiqueta no borra los movimientos que ya la usan. El número es cuántos movimientos la usan.</p>
+      <div class="etq-group union">
+        <h3>Unir etiquetas</h3>
+        <p class="muted small">Junta etiquetas repetidas o parecidas en una sola: los movimientos pasan a la que elijas.</p>
+        ${grupos.length ? grupos.map((g, i) => `<div class="union-fila">
+          <div class="chips">${g.map((e) => `<span class="chip">${esc(e)}${usos.get(e) ? ` · ${usos.get(e)}` : ''}</span>`).join('')}</div>
+          <div class="inline-add"><select data-union-dest="${i}" aria-label="Dejar como">${g.map((e) => `<option value="${esc(e)}">Dejar como: ${esc(e)}</option>`).join('')}</select><button class="btn small" type="button" data-union="${i}">Unir</button></div>
+        </div>`).join('') : '<p class="muted small">No hay etiquetas repetidas.</p>'}
+        <form class="union-manual" id="union-manual">
+          <label class="field"><span>Pasar los movimientos de</span><select id="un-de">${todas.map(opt).join('')}</select></label>
+          <label class="field"><span>a la etiqueta</span><select id="un-a">${todas.map(opt).join('')}</select></label>
+          <button class="btn small" type="submit">Unir</button>
+        </form>
+        ${ultima ? `<button class="btn small" type="button" id="union-deshacer">Deshacer la última unión (${esc(ultima.origenes.join(', '))} → ${esc(ultima.destino)})</button>` : ''}
+      </div>
     </section>
     <section class="card">
       <div class="card-head"><h2>Importar histórico</h2><button class="btn small" id="importar">Elegir archivo</button></div>
@@ -657,6 +686,20 @@ function bindView(v) {
     S.backend.saveAjustes({ etiquetas: e });
     inp.value = '';
   });
+  v.querySelectorAll('[data-union]').forEach((b) => {
+    const g = gruposParecidos()[+b.dataset.union];
+    armConfirm(b, '¿Unir? Toca otra vez', () => { const dest = v.querySelector(`[data-union-dest="${b.dataset.union}"]`).value; unirEtiquetas(g, dest); });
+  });
+  v.querySelector('#union-manual')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const de = v.querySelector('#un-de').value, a = v.querySelector('#un-a').value;
+    if (!de || !a || de === a) return toast('Elige dos etiquetas distintas');
+    const btn = ev.target.querySelector('button');
+    if (!btn.dataset.armed) { btn.dataset.armed = '1'; btn.textContent = '¿Unir? Toca otra vez'; btn.classList.add('armed'); setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = 'Unir'; btn.classList.remove('armed'); } }, 3500); return; }
+    unirEtiquetas([de], a);
+  });
+  const ud = v.querySelector('#union-deshacer');
+  if (ud) armConfirm(ud, '¿Deshacer? Toca otra vez', deshacerUnion);
   v.querySelector('#moneda-form')?.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const m = v.querySelector('#moneda').value.trim() || 'Bs';
@@ -679,8 +722,13 @@ function openSheet(title, body, onMount) {
       <div class="sheet-head"><h2 id="sheet-title">${title}</h2><button class="icon-btn" data-close aria-label="Cerrar">${I.cerrar}</button></div>
       <div class="sheet-body">${body}</div>
     </div>`;
-  document.body.classList.add('sheet-on');
+  if (!document.body.classList.contains('sheet-on')) bloquearFondo(true);
   root.querySelectorAll('[data-close]').forEach((b) => b.onclick = () => closeSheet());
+  // Al enfocar un campo (aparece el teclado) se desplaza dentro de la hoja para que quede a la vista
+  root.querySelector('.sheet').addEventListener('focusin', (ev) => {
+    if (!ev.target.matches('input, select, textarea')) return;
+    setTimeout(() => ev.target.scrollIntoView({ block: 'center', behavior: 'smooth' }), 280);
+  });
   if (!sheetOpen) history.pushState({ sheet: 1 }, '');
   sheetOpen = true;
   onMount?.(root.querySelector('.sheet'));
@@ -688,7 +736,33 @@ function openSheet(title, body, onMount) {
 function hideSheet() {
   sheetOpen = false;
   document.getElementById('sheet-root').innerHTML = '';
-  document.body.classList.remove('sheet-on');
+  bloquearFondo(false);
+  if (renderPendiente) { renderPendiente = false; schedule(); }
+}
+// Fija la página de atrás mientras hay una hoja (en iPad/iPhone overflow:hidden no basta y se movía el fondo).
+let fondoY = 0;
+function bloquearFondo(on) {
+  const b = document.body;
+  if (on) {
+    fondoY = window.scrollY;
+    b.style.top = `-${fondoY}px`;
+    b.classList.add('sheet-on');
+  } else if (b.classList.contains('sheet-on')) {
+    b.classList.remove('sheet-on');
+    b.style.top = '';
+    window.scrollTo(0, fondoY);
+  }
+}
+// Alto realmente visible (sin el teclado) para que la hoja nunca quede fuera de la pantalla.
+function ajustarVisor() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const set = () => {
+    const r = document.documentElement.style;
+    r.setProperty('--vvh', `${Math.round(vv.height)}px`);
+    r.setProperty('--kb', `${Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))}px`);
+  };
+  vv.addEventListener('resize', set); vv.addEventListener('scroll', set); set();
 }
 let afterClose = null;
 function closeSheet(after) {
@@ -725,12 +799,17 @@ function movSheet(mov, preset = {}) {
     if (preset.etiqueta) m.etiqueta = preset.etiqueta;
     if (preset.cuentaId && cuentaById(preset.cuentaId)) m.cuentaId = preset.cuentaId;
     if (preset.proyectoId && !proyById(preset.proyectoId)) m.proyectoId = null;
+    if (preset.descripcion) m.descripcion = preset.descripcion;
   }
   const cp = !mov && preset.comprobante;
   const proys = proyOrden().filter((p) => p.estado !== 'cerrado' || p.id === m.proyectoId);
   const body = `
   <form id="mov-form" novalidate>
-    ${cp ? `<p class="ocr-aviso ${m.etiqueta ? 'ok' : ''}">${m.etiqueta ? `Comprobante leído. Beneficiario conocido: <b>${esc(m.etiqueta)}</b>.` : 'Comprobante leído. Elige <b>qué gasto es</b>; la próxima vez se completará solo.'}${preset.monto > 0 ? '' : ' No se encontró el monto.'}</p>` : ''}
+    ${cp ? `<div class="ocr-aviso ${m.etiqueta ? 'ok' : ''}">
+      <p>${m.etiqueta ? `Comprobante leído. Beneficiario conocido: <b>${esc(m.etiqueta)}</b>.` : 'Comprobante leído. Elige <b>qué gasto es</b>; la próxima vez se completará solo.'}</p>
+      <p class="ocr-leido">${preset.monto > 0 ? `Monto <b>${money(preset.monto)}</b>` : '<b>No se encontró el monto</b>'} · ${preset.fechaDetectada ? `Fecha <b>${fechaCorta(m.fecha)}</b>` : '<b>No se encontró la fecha</b>: puse la de hoy'}</p>
+      ${preset.texto ? `<details class="ocr-texto"><summary>Ver texto leído</summary><pre>${esc(preset.texto)}</pre></details>` : ''}
+    </div>` : ''}
     ${!editing && !cp ? `<button type="button" class="btn small ocr-btn" id="mv-ocr">${I.recibo} Leer comprobante</button>` : ''}
     <div class="seg tipo" role="radiogroup" aria-label="Tipo de movimiento">
       ${[['gasto', 'Gasto'], ['ingreso', 'Ingreso'], ['transferencia', 'Transferencia']].map(([k, t]) => `<label class="${k}"><input type="radio" name="tipo" value="${k}" ${m.tipo === k ? 'checked' : ''}><span>${t}</span></label>`).join('')}
@@ -747,11 +826,9 @@ function movSheet(mov, preset = {}) {
     <div class="field" id="mv-etq-wrap"><span>Etiqueta</span><div class="chips pick" id="mv-etqs"></div></div>
     <div class="row-2" id="mv-cant-wrap">
       <label class="field"><span>Cantidad</span><input id="mv-cant" inputmode="decimal" placeholder="Ej.: 20" value="${m.cantidad ? String(m.cantidad).replace('.', ',') : ''}"></label>
-      <label class="field"><span>Unidad</span><input id="mv-unidad" list="unidades" placeholder="bolsa, m³…" value="${esc(m.unidad || '')}"></label>
+      <div class="field"><label for="mv-unidad">Unidad</label><input id="mv-unidad" placeholder="bolsa, m³…" value="${esc(m.unidad || '')}" autocomplete="off"><div class="sugs" id="mv-unidad-sugs"></div></div>
     </div>
-    <datalist id="unidades">${UNIDADES.map((u) => `<option value="${u}">`).join('')}</datalist>
-    <label class="field"><span>Descripción</span><input id="mv-desc" list="mv-desc-list" maxlength="120" value="${esc(m.descripcion || '')}" autocomplete="off"></label>
-    <datalist id="mv-desc-list"></datalist>
+    <div class="field"><label for="mv-desc">Descripción</label><input id="mv-desc" maxlength="120" value="${esc(m.descripcion || '')}" autocomplete="off"><div class="sugs" id="mv-desc-sugs"></div></div>
     <p class="form-msg" id="mv-msg" hidden></p>
     <div class="sheet-actions">
       ${editing ? `<button type="button" class="btn danger" id="mv-del">Eliminar</button>` : `<button type="button" class="btn" id="mv-otro">Guardar y otro</button>`}
@@ -770,12 +847,27 @@ function movSheet(mov, preset = {}) {
       if (t === 'ingreso') return a.ingreso;
       return pr ? a.proyecto : a.gasto;
     }
+    let verTodas = false, filtroEtq = '';
+    const VISIBLES = 8;
     function paintEtqs() {
       const lst = [...listaEtq()];
       if (etiqueta && !lst.includes(etiqueta)) lst.push(etiqueta);
-      $('#mv-etqs').innerHTML = lst.map((e) => `<button type="button" class="chip pickable ${e === etiqueta ? 'on' : ''}" data-e="${esc(e)}">${esc(e)}</button>`).join('')
+      const usos = usoEtiquetas(tipo(), !!$('#mv-proy').value);
+      // Más usadas primero (el orden de la lista desempata)
+      const orden = lst.map((e, i) => [e, usos.get(e) || 0, i]).sort((a, b) => b[1] - a[1] || a[2] - b[2]).map((x) => x[0]);
+      const muchas = orden.length > VISIBLES + 2;
+      let vis = orden;
+      if (muchas && !verTodas) { vis = orden.slice(0, VISIBLES); if (etiqueta && !vis.includes(etiqueta)) vis.push(etiqueta); }
+      if (verTodas && filtroEtq) vis = orden.filter((e) => norm(e).includes(norm(filtroEtq)) || e === etiqueta);
+      $('#mv-etqs').innerHTML = (verTodas && muchas ? `<input class="etq-buscar" id="mv-etq-q" placeholder="Buscar etiqueta…" value="${esc(filtroEtq)}" autocomplete="off">` : '')
+        + vis.map((e) => `<button type="button" class="chip pickable ${e === etiqueta ? 'on' : ''}" data-e="${esc(e)}">${esc(e)}</button>`).join('')
+        + (muchas ? `<button type="button" class="chip pickable mas" id="mv-etq-mas">${verTodas ? 'Ver menos' : `Ver todas (${orden.length})`}</button>` : '')
         + `<button type="button" class="chip pickable add" id="mv-new-etq">+ Nueva</button>`;
-      $('#mv-etqs').querySelectorAll('[data-e]').forEach((b) => b.onclick = () => { etiqueta = b.dataset.e; dyn(); });
+      $('#mv-etqs').querySelectorAll('[data-e]').forEach((b) => b.onclick = () => { etiqueta = b.dataset.e; verTodas = false; filtroEtq = ''; dyn(); });
+      const mas = $('#mv-etq-mas');
+      if (mas) mas.onclick = () => { verTodas = !verTodas; filtroEtq = ''; paintEtqs(); if (verTodas) $('#mv-etq-q')?.focus({ preventScroll: true }); };
+      const q = $('#mv-etq-q');
+      if (q) q.oninput = () => { filtroEtq = q.value; const pos = q.selectionStart; paintEtqs(); const n = $('#mv-etq-q'); n.focus({ preventScroll: true }); try { n.setSelectionRange(pos, pos); } catch {} };
       $('#mv-new-etq').onclick = () => {
         const wrap = $('#mv-etqs');
         wrap.insertAdjacentHTML('beforeend', `<span class="new-etq"><input id="mv-etq-new" placeholder="Nombre" maxlength="40"><button type="button" class="btn small" id="mv-etq-ok">Agregar</button></span>`);
@@ -804,18 +896,38 @@ function movSheet(mov, preset = {}) {
       const e = norm(etiqueta);
       $('#mv-cant-wrap').hidden = isT || e !== 'materiales';
       $('#mv-desc').placeholder = isT ? 'Ej.: Retiro del cajero' : e === 'materiales' ? 'Ej.: Cemento, fierro de 3/8, arena' : e === 'pago a trabajadores' ? 'Nombre del trabajador' : e === 'transporte' ? 'Ej.: Flete de arena, pasaje' : e === 'comida' ? 'Ej.: Almuerzo de la cuadrilla' : '¿En qué fue? (opcional)';
-      // Sugerencias de descripciones usadas antes con esta etiqueta
-      const prev = [...new Set(S.movs.filter((x) => x.etiqueta === etiqueta && x.descripcion).map((x) => x.descripcion))].slice(0, 30);
-      $('#mv-desc-list').innerHTML = prev.map((d) => `<option value="${esc(d)}">`).join('');
+      // Sugerencias de descripciones usadas antes con esta etiqueta (las más recientes primero)
       const pr = $('#mv-proy').value;
-      if (pr && t === 'gasto') {
-        const nm = norm(etiqueta);
-        if (nm === 'pago a trabajadores') {
-          const trab = [...new Set(S.movs.filter((x) => x.proyectoId === pr && norm(x.etiqueta) === nm && x.descripcion).map((x) => x.descripcion))];
-          if (trab.length) $('#mv-desc-list').innerHTML = trab.map((d) => `<option value="${esc(d)}">`).join('');
-        }
+      let base = S.movs.filter((x) => x.etiqueta === etiqueta && x.descripcion);
+      if (pr && t === 'gasto' && norm(etiqueta) === 'pago a trabajadores') {
+        const trab = base.filter((x) => x.proyectoId === pr);
+        if (trab.length) base = trab;
       }
+      descPrevias = [...new Set(movOrden(base).map((x) => x.descripcion))].slice(0, 40);
+      pintarSugs('desc');
     }
+    // Sugerencias en línea bajo el campo (la lista nativa del celular se superponía a la hoja)
+    let descPrevias = [];
+    const fuentes = { desc: () => descPrevias, unidad: () => UNIDADES };
+    function pintarSugs(k) {
+      const inp = $(`#mv-${k}`), box = $(`#mv-${k}-sugs`);
+      if (!inp || !box) return;
+      const q = norm(inp.value);
+      const lst = fuentes[k]().filter((d) => norm(d) !== q && (!q || norm(d).includes(q))).slice(0, k === 'desc' ? 6 : 8);
+      box.innerHTML = lst.map((d) => `<button type="button" class="chip pickable sug" data-sug="${esc(d)}">${esc(d)}</button>`).join('');
+      box.hidden = !lst.length || (k === 'desc' && !q && document.activeElement !== inp);
+      box.querySelectorAll('[data-sug]').forEach((b) => {
+        b.onpointerdown = (ev) => ev.preventDefault(); // no quitar el foco del campo
+        b.onclick = () => { inp.value = b.dataset.sug; pintarSugs(k); };
+      });
+    }
+    for (const k of ['desc', 'unidad']) {
+      const inp = $(`#mv-${k}`);
+      inp.addEventListener('input', () => pintarSugs(k));
+      inp.addEventListener('focus', () => pintarSugs(k));
+      inp.addEventListener('blur', () => setTimeout(() => { const box = $(`#mv-${k}-sugs`); if (box && !inp.value) box.hidden = true; }, 150));
+    }
+    pintarSugs('unidad');
     sh.querySelectorAll('input[name=tipo]').forEach((r) => r.onchange = dyn);
     $('#mv-proy').onchange = dyn;
     dyn();
@@ -856,7 +968,7 @@ function movSheet(mov, preset = {}) {
       if (cp && d.tipo === 'gasto') { recordarGasto(preset.benef, d); preset.benef = null; }
       toast(editing ? 'Cambios guardados' : `${d.tipo === 'gasto' ? 'Gasto' : d.tipo === 'ingreso' ? 'Ingreso' : 'Transferencia'} de ${money(d.monto)} guardado`);
       if (otro) {
-        $('#mv-monto').value = ''; $('#mv-desc').value = ''; $('#mv-cant').value = ''; msg(''); $('#mv-monto').focus();
+        $('#mv-monto').value = ''; $('#mv-desc').value = ''; $('#mv-cant').value = ''; msg(''); pintarSugs('desc'); $('#mv-monto').focus();
       } else closeSheet();
     }
     $('#mov-form').onsubmit = (ev) => { ev.preventDefault(); save(false); };
@@ -1202,6 +1314,95 @@ function deshacerImportacion() {
   toast(`Importación deshecha: ${movs.length} movimientos borrados`);
 }
 
+/* ---------- Etiquetas: uso y unión de parecidas ---------- */
+let usoMemo = null;
+// Veces que se usó cada etiqueta, por tipo y por si es gasto de obra o general.
+function usoEtiquetas(tipo, deObra) {
+  if (!usoMemo || usoMemo.movs !== S.movs) usoMemo = { movs: S.movs, m: new Map() };
+  const k = `${tipo}:${deObra ? 'o' : 'g'}`;
+  if (!usoMemo.m.has(k)) {
+    const c = new Map();
+    for (const x of S.movs) if (x.etiqueta && x.tipo === tipo && !!x.proyectoId === deObra) c.set(x.etiqueta, (c.get(x.etiqueta) || 0) + 1);
+    usoMemo.m.set(k, c);
+  }
+  return usoMemo.m.get(k);
+}
+function usoTotalEtiquetas() {
+  const c = new Map();
+  for (const x of S.movs) if (x.etiqueta) c.set(x.etiqueta, (c.get(x.etiqueta) || 0) + 1);
+  return c;
+}
+// "🍜 Comida" = "comida"; "Servicios básicos" = "servicio basico"
+const claveEtq = (e) => norm(e).replace(/[^a-z0-9ñ ]/g, ' ').replace(/\s+/g, ' ').trim()
+  .split(' ').map((w) => (w.length > 4 && w.endsWith('s') ? w.slice(0, -1) : w)).join(' ');
+function distancia(a, b) {
+  if (Math.abs(a.length - b.length) > 1) return 2;
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+// Grupos de etiquetas que parecen la misma (iguales sin emoji/tildes/plural, o con una letra de diferencia).
+function gruposParecidos() {
+  const usos = usoTotalEtiquetas();
+  const todas = [...new Set([...Object.values(ajustes().etiquetas).flat(), ...usos.keys()])].filter(Boolean);
+  const grupos = [];
+  for (const e of todas) {
+    const k = claveEtq(e);
+    if (!k) continue;
+    const g = grupos.find((x) => x.clave === k || (k.length >= 6 && distancia(x.clave, k) <= 1));
+    if (g) g.etqs.push(e); else grupos.push({ clave: k, etqs: [e] });
+  }
+  // En cada grupo, primero la más usada (es la que se propone dejar)
+  return grupos.filter((g) => g.etqs.length > 1).map((g) => g.etqs.sort((a, b) => (usos.get(b) || 0) - (usos.get(a) || 0) || a.length - b.length));
+}
+function leerUltimaUnion() { try { const u = JSON.parse(localGet('ultimaUnion') || 'null'); return u?.destino ? u : null; } catch { return null; } }
+
+function unirEtiquetas(etqs, destino) {
+  const origenes = etqs.filter((e) => e !== destino);
+  if (!origenes.length) return;
+  const movs = S.movs.filter((m) => origenes.includes(m.etiqueta));
+  const antes = structuredClone(ajustes().etiquetas), e = structuredClone(antes);
+  for (const k of Object.keys(e)) {
+    const i = e[k].findIndex((x) => origenes.includes(x));
+    if (i < 0) continue;
+    const nueva = e[k].filter((x) => !origenes.includes(x));
+    if (!nueva.includes(destino)) nueva.splice(Math.min(i, nueva.length), 0, destino);
+    e[k] = nueva;
+  }
+  localSet('ultimaUnion', JSON.stringify({ destino, origenes, cambios: movs.map((m) => [m.id, m.etiqueta]), etiquetas: antes, fecha: Date.now() }));
+  if (movs.length) S.backend.bulk('movimientos', movs.map(({ id, ...data }) => ({ id, data: { ...data, etiqueta: destino } })));
+  S.ajustes = { ...(S.ajustes || {}), etiquetas: e };
+  S.backend.saveAjustes({ etiquetas: e });
+  renombrarEtiquetaEnMemoria(origenes, destino);
+  toast(`${origenes.join(', ')} → ${destino}: ${movs.length} movimiento${movs.length === 1 ? '' : 's'}`);
+  schedule();
+}
+
+function deshacerUnion() {
+  const u = leerUltimaUnion();
+  if (!u) return;
+  const porId = new Map(S.movs.map((m) => [m.id, m]));
+  const items = [];
+  for (const [id, etq] of u.cambios) {
+    const m = porId.get(id);
+    if (m && m.etiqueta === u.destino) { const { id: _, ...data } = m; items.push({ id, data: { ...data, etiqueta: etq } }); }
+  }
+  if (items.length) S.backend.bulk('movimientos', items);
+  // Listas: vuelve el orden de antes y conserva lo agregado después de la unión
+  const ahora = ajustes().etiquetas, e = {};
+  for (const k of Object.keys(ahora)) {
+    const antes = u.etiquetas?.[k] || [];
+    const agregadaPorUnion = antes.includes(u.destino) ? null : (antes.some((x) => u.origenes.includes(x)) ? u.destino : null);
+    e[k] = [...antes, ...ahora[k].filter((x) => !antes.includes(x) && x !== agregadaPorUnion)];
+  }
+  S.ajustes = { ...(S.ajustes || {}), etiquetas: e };
+  S.backend.saveAjustes({ etiquetas: e });
+  localSet('ultimaUnion', '');
+  toast(`Unión deshecha: ${items.length} movimiento${items.length === 1 ? '' : 's'}`);
+  schedule();
+}
+
 /* ---------- Copia de seguridad ---------- */
 async function descargarCopia() {
   const nombre = `cuentas-claras-${today()}.json`;
@@ -1283,11 +1484,13 @@ async function leerComprobante(img) {
   const r = analizarComprobante(texto);
   // Claves actuales + las de la v1.11, para reconocer también lo aprendido antes
   const benef = [...clavesBeneficiario(r.beneficiario), ...await clavesV111(r.beneficiario)];
-  r.beneficiario = null; texto = '';
+  r.beneficiario = null;
   const prev = buscarGasto(benef) || {};
   movSheet(null, {
     comprobante: true, tipo: 'gasto', benef,
-    fecha: r.fecha, monto: r.monto,
+    fecha: r.fecha, fechaDetectada: r.fechaDetectada, monto: r.monto,
+    descripcion: r.glosa || prev.descripcion || '',
+    texto: texto.trim().slice(0, 3000), // solo se muestra en la hoja; no se guarda
     etiqueta: prev.etiquetaId || '', cuentaId: prev.cuentaId || null, proyectoId: prev.proyectoId || null,
   });
 }
