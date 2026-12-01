@@ -15,16 +15,30 @@ export async function compartirArchivo(nombre, texto) {
 
 // Imagen compartida desde otra app (galería, app del banco) con "Compartir → Cuentas Claras".
 // Devuelve un Blob o null. La copia temporal se borra para no procesarla dos veces.
-export async function imagenCompartida() {
-  if (!Capacitor.isNativePlatform()) return null;
+let enCurso = null;
+export function imagenCompartida() {
+  if (!Capacitor.isNativePlatform()) return Promise.resolve(null);
+  // Al volver a la app llegan varios avisos (visibilidad, foco, resume): se atiende uno solo
+  if (!enCurso) enCurso = leerCompartida().finally(() => { enCurso = null; });
+  return enCurso;
+}
+async function leerCompartida() {
   let r;
   try { r = await SendIntent.checkSendIntentReceived(); } catch { return null; }
   if (!r?.url || !String(r.type || '').startsWith('image/')) return null;
   const ruta = decodeURIComponent(r.url);
   try {
-    const res = await fetch(Capacitor.convertFileSrc(ruta));
-    if (!res.ok) return null;
-    return await res.blob();
+    try {
+      const res = await fetch(Capacitor.convertFileSrc(ruta));
+      if (res.ok) return await res.blob();
+    } catch {}
+    // Respaldo: leer el archivo con Filesystem
+    const { data } = await Filesystem.readFile({ path: ruta });
+    if (data instanceof Blob) return data;
+    const bin = atob(data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: r.type });
   } catch { return null; }
-  finally { Filesystem.deleteFile({ path: ruta }).catch(() => {}); }
+  finally { await Filesystem.deleteFile({ path: ruta }).catch(() => {}); }
 }
