@@ -358,7 +358,7 @@ input:focus, select:focus { outline: none; border-color: var(--ink); }
 /* Tablet y PC: ventana amplia arriba (no centrada), así el teclado no la tapa y se puede desplazar */
 @media (min-width: 700px) {
   .sheet {
-    left: 50%; right: auto; bottom: auto; top: calc(env(safe-area-inset-top, 0px) + 20px); width: min(720px, calc(100vw - 48px));
+    left: 50%; right: auto; bottom: auto; top: calc(var(--vvt, 0px) + env(safe-area-inset-top, 0px) + 20px); width: min(720px, calc(100vw - 48px));
     max-height: calc(var(--vvh, 100dvh) - 40px - env(safe-area-inset-top, 0px)); transform: translateX(-50%); border-radius: 18px; animation: pop .2s ease;
   }
   .sheet-head { padding: 18px 24px 10px; }
@@ -438,3 +438,5 @@ input:focus, select:focus { outline: none; border-color: var(--ink); }
 .union-manual { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: end; padding-top: 10px; border-top: 1px dashed var(--line); }
 @media (max-width: 520px) { .union-manual { grid-template-columns: 1fr; } }
 .union .btn.armed, .union-manual .btn.armed { background: var(--gasto); color: #fff; border-color: var(--gasto); }
+
+.mv-cant-link { justify-self: start; margin-top: -6px; }

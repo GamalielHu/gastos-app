@@ -12,7 +12,6 @@ const ETIQUETAS_DEF = {
   proyecto: ['Materiales', 'Transporte', 'Comida', 'Pago a trabajadores', 'Herramientas', 'Alquiler de maquinaria', 'Otros'],
 };
 const TIPOS_CUENTA = [['efectivo', 'Efectivo'], ['banco', 'Banco'], ['billetera', 'Billetera móvil'], ['otra', 'Otra']];
-const UNIDADES = ['bolsa', 'm³', 'm²', 'm', 'kg', 'qq', 'pieza', 'unidad', 'barra', 'viaje', 'global'];
 
 /* ---------- Estado ---------- */
 const now = new Date();
@@ -727,7 +726,7 @@ function openSheet(title, body, onMount) {
   // Al enfocar un campo (aparece el teclado) se desplaza dentro de la hoja para que quede a la vista
   root.querySelector('.sheet').addEventListener('focusin', (ev) => {
     if (!ev.target.matches('input, select, textarea')) return;
-    setTimeout(() => ev.target.scrollIntoView({ block: 'center', behavior: 'smooth' }), 280);
+    setTimeout(() => alaVista(ev.target), 320);
   });
   if (!sheetOpen) history.pushState({ sheet: 1 }, '');
   sheetOpen = true;
@@ -753,13 +752,22 @@ function bloquearFondo(on) {
     window.scrollTo(0, fondoY);
   }
 }
-// Alto realmente visible (sin el teclado) para que la hoja nunca quede fuera de la pantalla.
+// Desplaza solo el cuerpo de la hoja hasta el campo (scrollIntoView también movía la pantalla del iPad).
+function alaVista(el) {
+  const body = el.closest('.sheet-body');
+  if (!body || !el.isConnected) return;
+  const b = body.getBoundingClientRect(), r = el.getBoundingClientRect();
+  const margen = 70; // espacio para los botones de guardar fijos abajo
+  if (r.top < b.top + 8 || r.bottom > b.bottom - margen) body.scrollTo({ top: body.scrollTop + (r.top - b.top) - b.height / 3, behavior: 'smooth' });
+}
+// Alto y posición realmente visibles (sin el teclado) para que la hoja nunca quede fuera de la pantalla.
 function ajustarVisor() {
   const vv = window.visualViewport;
   if (!vv) return;
   const set = () => {
     const r = document.documentElement.style;
     r.setProperty('--vvh', `${Math.round(vv.height)}px`);
+    r.setProperty('--vvt', `${Math.max(0, Math.round(vv.offsetTop))}px`);
     r.setProperty('--kb', `${Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))}px`);
   };
   vv.addEventListener('resize', set); vv.addEventListener('scroll', set); set();
@@ -824,9 +832,10 @@ function movSheet(mov, preset = {}) {
       <select id="mv-proy"><option value="">No, es general</option>${proys.map((p) => `<option value="${p.id}" ${m.proyectoId === p.id ? 'selected' : ''}>${esc(p.nombre)}</option>`).join('')}</select>
     </label>
     <div class="field" id="mv-etq-wrap"><span>Etiqueta</span><div class="chips pick" id="mv-etqs"></div></div>
+    <button type="button" class="link small mv-cant-link" id="mv-cant-ver" hidden>+ Agregar cantidad (opcional)</button>
     <div class="row-2" id="mv-cant-wrap">
       <label class="field"><span>Cantidad</span><input id="mv-cant" inputmode="decimal" placeholder="Ej.: 20" value="${m.cantidad ? String(m.cantidad).replace('.', ',') : ''}"></label>
-      <div class="field"><label for="mv-unidad">Unidad</label><input id="mv-unidad" placeholder="bolsa, m³…" value="${esc(m.unidad || '')}" autocomplete="off"><div class="sugs" id="mv-unidad-sugs"></div></div>
+      <label class="field"><span>Unidad</span><input id="mv-unidad" placeholder="bolsa, m³…" value="${esc(m.unidad || '')}" autocomplete="off"></label>
     </div>
     <div class="field"><label for="mv-desc">Descripción</label><input id="mv-desc" maxlength="120" value="${esc(m.descripcion || '')}" autocomplete="off"><div class="sugs" id="mv-desc-sugs"></div></div>
     <p class="form-msg" id="mv-msg" hidden></p>
@@ -840,6 +849,7 @@ function movSheet(mov, preset = {}) {
   openSheet(editing ? 'Editar movimiento' : 'Nuevo movimiento', body, (sh) => {
     const $ = (s) => sh.querySelector(s);
     let etiqueta = m.etiqueta || '';
+    let verCant = !!m.cantidad;
     const tipo = () => sh.querySelector('input[name=tipo]:checked').value;
 
     function listaEtq() {
@@ -894,7 +904,10 @@ function movSheet(mov, preset = {}) {
       if (!isT && etiqueta && !listaEtq().includes(etiqueta) && !(mov && mov.etiqueta === etiqueta)) etiqueta = '';
       paintEtqs();
       const e = norm(etiqueta);
-      $('#mv-cant-wrap').hidden = isT || e !== 'materiales';
+      // Cantidad y unidad casi no se usan: solo a pedido (o si el movimiento ya las tiene)
+      const esMat = !isT && e === 'materiales';
+      $('#mv-cant-wrap').hidden = !esMat || !verCant;
+      $('#mv-cant-ver').hidden = !esMat || verCant;
       $('#mv-desc').placeholder = isT ? 'Ej.: Retiro del cajero' : e === 'materiales' ? 'Ej.: Cemento, fierro de 3/8, arena' : e === 'pago a trabajadores' ? 'Nombre del trabajador' : e === 'transporte' ? 'Ej.: Flete de arena, pasaje' : e === 'comida' ? 'Ej.: Almuerzo de la cuadrilla' : '¿En qué fue? (opcional)';
       // Sugerencias de descripciones usadas antes con esta etiqueta (las más recientes primero)
       const pr = $('#mv-proy').value;
@@ -908,7 +921,7 @@ function movSheet(mov, preset = {}) {
     }
     // Sugerencias en línea bajo el campo (la lista nativa del celular se superponía a la hoja)
     let descPrevias = [];
-    const fuentes = { desc: () => descPrevias, unidad: () => UNIDADES };
+    const fuentes = { desc: () => descPrevias };
     function pintarSugs(k) {
       const inp = $(`#mv-${k}`), box = $(`#mv-${k}-sugs`);
       if (!inp || !box) return;
@@ -921,17 +934,17 @@ function movSheet(mov, preset = {}) {
         b.onclick = () => { inp.value = b.dataset.sug; pintarSugs(k); };
       });
     }
-    for (const k of ['desc', 'unidad']) {
+    for (const k of ['desc']) {
       const inp = $(`#mv-${k}`);
       inp.addEventListener('input', () => pintarSugs(k));
       inp.addEventListener('focus', () => pintarSugs(k));
       inp.addEventListener('blur', () => setTimeout(() => { const box = $(`#mv-${k}-sugs`); if (box && !inp.value) box.hidden = true; }, 150));
     }
-    pintarSugs('unidad');
+    $('#mv-cant-ver').onclick = () => { verCant = true; dyn(); $('#mv-cant').focus(); };
     sh.querySelectorAll('input[name=tipo]').forEach((r) => r.onchange = dyn);
     $('#mv-proy').onchange = dyn;
     dyn();
-    if (cp && !etiqueta) setTimeout(() => { $('#mv-etq-wrap').scrollIntoView({ block: 'center' }); $('#mv-etqs .chip')?.focus(); }, 80);
+    if (cp && !etiqueta) setTimeout(() => { alaVista($('#mv-etq-wrap')); $('#mv-etqs .chip')?.focus({ preventScroll: true }); }, 80);
     else if (!editing && !(cp && m.monto > 0)) setTimeout(() => $('#mv-monto').focus(), 60);
     $('#mv-ocr')?.addEventListener('click', () => document.getElementById('input-comprobante').click());
 
@@ -953,7 +966,7 @@ function movSheet(mov, preset = {}) {
         if (!etiqueta) { msg('Elige una etiqueta.'); return null; }
         d.etiqueta = etiqueta;
         d.proyectoId = $('#mv-proy').value || null;
-        if (norm(etiqueta) === 'materiales') {
+        if (norm(etiqueta) === 'materiales' && !$('#mv-cant-wrap').hidden) {
           const c = parseMonto($('#mv-cant').value);
           if (c > 0) { d.cantidad = c; d.unidad = $('#mv-unidad').value.trim(); }
         }
