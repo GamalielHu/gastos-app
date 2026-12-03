@@ -133,6 +133,7 @@ export function extraerGlosa(texto) {
 const ETQ_BENEF = [
   'nombre del beneficiario', 'nombre del destinatario', 'titular de la cuenta destino', 'titular cuenta destino', 'titular destino',
   'beneficiario', 'destinatario', 'a nombre de', 'enviado a', 'pagado a', 'transferido a', 'abonado a', 'para:', 'nombre:',
+  'cuenta destino', 'cuenta de destino',
 ];
 const RE_CUENTA = /(?:cuenta|cta\.?|nro\.?\s*(?:de\s*)?cuenta)\s*(?:de\s*)?(?:destino|abono|beneficiario|destinatario)\s*[:\-]?\s*(?:nro\.?|n°)?\s*([\dxX*•][\d\-\sxX*•]{3,})/i;
 
@@ -149,13 +150,31 @@ export function extraerBeneficiario(texto) {
     if ((resto.match(/[a-záéíóúñ]/gi) || []).length >= 3) nombre = resto;
   }
   const c = String(texto ?? '').match(RE_CUENTA);
-  const cuenta = c ? c[1].replace(/\D/g, '') : '';
-  return { nombre, cuenta: cuenta.length >= 4 ? cuenta : null };
+  const cuenta = c ? c[1].replace(/\D/g, '') : cuentaTrasEtiqueta(lineas, /^(?:cuenta|cta\.?)\s*(?:de\s*)?(?:destino|abono)/);
+  return { nombre, cuenta: cuenta && cuenta.length >= 4 ? cuenta : null };
 }
+
+// Número de cuenta en las 3 líneas que siguen a una etiqueta ("Cuenta destino:" / nombre / "2495609-000-005")
+function cuentaTrasEtiqueta(lineas, re) {
+  for (let i = 0; i < lineas.length; i++) {
+    if (!re.test(sinTildes(lineas[i]).toLowerCase())) continue;
+    for (const l of [lineas[i], ...lineas.slice(i + 1, i + 4)]) {
+      const m = l.match(/(\d[\d\-\s]{4,}\d)/);
+      if (m && m[1].replace(/\D/g, '').length >= 6) return m[1].replace(/\D/g, '');
+    }
+  }
+  return null;
+}
+export const extraerCuentaOrigen = (texto) => cuentaTrasEtiqueta(String(texto ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean), /^(?:cuenta|cta\.?)\s*(?:de\s*)?(?:origen|debito|cargo)/);
+// "Transferencia Ctas propias", "entre mis cuentas": no es un gasto, es una transferencia.
+export const esEntreCuentasPropias = (texto) => /\b(?:ctas?|cuentas?)\.?\s+propias\b|\bentre\s+(?:mis\s+)?cuentas\b/i.test(sinTildes(texto));
 
 export function analizarComprobante(texto) {
   const fecha = buscarFecha(texto);
-  return { monto: extraerMonto(texto), fecha: fecha || hoyIso(), fechaDetectada: !!fecha, glosa: extraerGlosa(texto), beneficiario: extraerBeneficiario(texto) };
+  return {
+    monto: extraerMonto(texto), fecha: fecha || hoyIso(), fechaDetectada: !!fecha, glosa: extraerGlosa(texto),
+    beneficiario: extraerBeneficiario(texto), cuentaOrigen: extraerCuentaOrigen(texto), propias: esEntreCuentasPropias(texto),
+  };
 }
 
 /* ---------- Memoria: beneficiario normalizado → { etiquetaId, proyectoId, cuentaId } ---------- */
@@ -253,4 +272,17 @@ export function renombrarEtiquetaEnMemoria(origenes, destino) {
   let cambio = false;
   for (const v of Object.values(mem)) if (origenes.includes(v.etiquetaId)) { v.etiquetaId = destino; cambio = true; }
   if (cambio) try { localStorage.setItem(CLAVE, JSON.stringify(mem)); } catch {}
+}
+
+/* ---------- Memoria de cuentas: nº de cuenta del banco → cuenta de la app (solo se añade o actualiza) ---------- */
+const CLAVE_CUENTAS = 'cc_cuentas_map';
+export function buscarCuenta(numero) {
+  if (!numero) return null;
+  return leerClave(CLAVE_CUENTAS)[numero] || null;
+}
+export function recordarCuenta(numero, cuentaId) {
+  if (!numero || !cuentaId) return;
+  const mem = leerClave(CLAVE_CUENTAS);
+  mem[numero] = cuentaId;
+  try { localStorage.setItem(CLAVE_CUENTAS, JSON.stringify(mem)); } catch {}
 }

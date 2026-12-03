@@ -440,3 +440,6 @@ input:focus, select:focus { outline: none; border-color: var(--ink); }
 .union .btn.armed, .union-manual .btn.armed { background: var(--gasto); color: #fff; border-color: var(--gasto); }
 
 .mv-cant-link { justify-self: start; margin-top: -6px; }
+
+.monto-ver { min-height: 1.1em; font-size: .8rem; color: var(--muted); font-weight: 600; }
+.monto-ver.mal { color: var(--gasto); }
