@@ -3,7 +3,7 @@ import { PALETA, esc, money, num, signed, parseMonto, today, isoDate, mesNombre,
 import { pieChart } from './pie.js';
 import { I, iconCuenta } from './icons.js';
 import { createLocalBackend } from './local-backend.js';
-import { analizarComprobante, clavesBeneficiario, clavesV111, buscarGasto, recordarGasto, renombrarEtiquetaEnMemoria } from './ocr-comprobantes.js';
+import { analizarComprobante, clavesBeneficiario, clavesV111, buscarGasto, recordarGasto, renombrarEtiquetaEnMemoria, buscarCuenta, recordarCuenta } from './ocr-comprobantes.js';
 
 /* ---------- Valores por defecto ---------- */
 const ETIQUETAS_DEF = {
@@ -806,6 +806,7 @@ function movSheet(mov, preset = {}) {
     if (preset.monto > 0) m.monto = preset.monto;
     if (preset.etiqueta) m.etiqueta = preset.etiqueta;
     if (preset.cuentaId && cuentaById(preset.cuentaId)) m.cuentaId = preset.cuentaId;
+    if (preset.cuentaDestinoId && cuentaById(preset.cuentaDestinoId)) m.cuentaDestinoId = preset.cuentaDestinoId;
     if (preset.proyectoId && !proyById(preset.proyectoId)) m.proyectoId = null;
     if (preset.descripcion) m.descripcion = preset.descripcion;
   }
@@ -814,7 +815,7 @@ function movSheet(mov, preset = {}) {
   const body = `
   <form id="mov-form" novalidate>
     ${cp ? `<div class="ocr-aviso ${m.etiqueta ? 'ok' : ''}">
-      <p>${m.etiqueta ? `Comprobante leído. Beneficiario conocido: <b>${esc(m.etiqueta)}</b>.` : 'Comprobante leído. Elige <b>qué gasto es</b>; la próxima vez se completará solo.'}</p>
+      <p>${m.tipo === 'transferencia' ? `Comprobante leído: <b>transferencia entre tus cuentas</b>. ${m.cuentaDestinoId ? 'Cuentas completadas.' : 'Elige las cuentas; la próxima vez se completarán solas.'}` : m.etiqueta ? `Comprobante leído. Beneficiario conocido: <b>${esc(m.etiqueta)}</b>.` : 'Comprobante leído. Elige <b>qué gasto es</b>; la próxima vez se completará solo.'}</p>
       <p class="ocr-leido">${preset.monto > 0 ? `Monto <b>${money(preset.monto)}</b>` : '<b>No se encontró el monto</b>'} · ${preset.fechaDetectada ? `Fecha <b>${fechaCorta(m.fecha)}</b>` : '<b>No se encontró la fecha</b>: puse la de hoy'}</p>
       ${preset.texto ? `<details class="ocr-texto"><summary>Ver texto leído</summary><pre>${esc(preset.texto)}</pre></details>` : ''}
     </div>` : ''}
@@ -822,7 +823,7 @@ function movSheet(mov, preset = {}) {
     <div class="seg tipo" role="radiogroup" aria-label="Tipo de movimiento">
       ${[['gasto', 'Gasto'], ['ingreso', 'Ingreso'], ['transferencia', 'Transferencia']].map(([k, t]) => `<label class="${k}"><input type="radio" name="tipo" value="${k}" ${m.tipo === k ? 'checked' : ''}><span>${t}</span></label>`).join('')}
     </div>
-    <label class="field monto"><span>Monto (${esc(getMoneda())})</span><input id="mv-monto" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${m.monto !== '' ? num(m.monto) : ''}"></label>
+    <label class="field monto"><span>Monto (${esc(getMoneda())})</span><input id="mv-monto" inputmode="decimal" autocomplete="off" placeholder="0,00" value="${m.monto !== '' ? num(m.monto) : ''}"><small class="monto-ver" id="mv-monto-ver" aria-live="polite"></small></label>
     <div class="row-2">
       <label class="field"><span>Fecha</span><input id="mv-fecha" type="date" value="${m.fecha}" max="2099-12-31"></label>
       <label class="field"><span id="mv-cuenta-lbl">Cuenta</span><select id="mv-cuenta">${cuentasOrden().map((c) => `<option value="${c.id}" ${m.cuentaId === c.id ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}</select></label>
@@ -941,6 +942,14 @@ function movSheet(mov, preset = {}) {
       inp.addEventListener('blur', () => setTimeout(() => { const box = $(`#mv-${k}-sugs`); if (box && !inp.value) box.hidden = true; }, 150));
     }
     $('#mv-cant-ver').onclick = () => { verCant = true; dyn(); $('#mv-cant').focus(); };
+    // Punto o coma valen como decimal; debajo se ve cómo se va a guardar
+    const verMonto = () => {
+      const v = $('#mv-monto').value.trim(), n = parseMonto(v), el = $('#mv-monto-ver');
+      el.textContent = !v ? '' : Number.isFinite(n) && n > 0 ? `Se guardará: ${money(n)}` : 'Monto no válido: usa punto o coma solo para los decimales (ej.: 66.50 o 66,50)';
+      el.classList.toggle('mal', !!v && !(Number.isFinite(n) && n > 0));
+    };
+    $('#mv-monto').addEventListener('input', verMonto);
+    $('#mv-monto').addEventListener('focus', () => { if (cp && $('#mv-monto').value) $('#mv-monto').select(); });
     sh.querySelectorAll('input[name=tipo]').forEach((r) => r.onchange = dyn);
     $('#mv-proy').onchange = dyn;
     dyn();
@@ -952,7 +961,7 @@ function movSheet(mov, preset = {}) {
     function collect() {
       const t = tipo();
       const monto = parseMonto($('#mv-monto').value);
-      if (!(monto > 0)) { msg('Escribe un monto mayor a cero.'); $('#mv-monto').focus(); return null; }
+      if (!(monto > 0)) { msg(Number.isNaN(monto) && $('#mv-monto').value.trim() ? 'El monto no es válido. Ejemplos: 66.50 o 66,50 o 1.250,50' : 'Escribe un monto mayor a cero.'); $('#mv-monto').focus(); return null; }
       const fecha = $('#mv-fecha').value;
       if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) { msg('Elige una fecha.'); return null; }
       const d = { tipo: t, monto, fecha, cuentaId: $('#mv-cuenta').value, descripcion: $('#mv-desc').value.trim(), creado: mov?.creado || Date.now(), editado: Date.now() };
@@ -979,9 +988,11 @@ function movSheet(mov, preset = {}) {
       localSet('ultimaCuenta', d.cuentaId);
       // La memoria del beneficiario queda solo en este dispositivo; el nombre no se guarda en el movimiento.
       if (cp && d.tipo === 'gasto') { recordarGasto(preset.benef, d); preset.benef = null; }
+      // Nº de cuenta del banco → cuenta de la app, para el próximo comprobante
+      if (cp) { recordarCuenta(preset.nroOrigen, d.cuentaId); if (d.tipo === 'transferencia') recordarCuenta(preset.nroDestino, d.cuentaDestinoId); }
       toast(editing ? 'Cambios guardados' : `${d.tipo === 'gasto' ? 'Gasto' : d.tipo === 'ingreso' ? 'Ingreso' : 'Transferencia'} de ${money(d.monto)} guardado`);
       if (otro) {
-        $('#mv-monto').value = ''; $('#mv-desc').value = ''; $('#mv-cant').value = ''; msg(''); pintarSugs('desc'); $('#mv-monto').focus();
+        $('#mv-monto').value = ''; $('#mv-desc').value = ''; $('#mv-cant').value = ''; msg(''); pintarSugs('desc'); verMonto(); $('#mv-monto').focus();
       } else closeSheet();
     }
     $('#mov-form').onsubmit = (ev) => { ev.preventDefault(); save(false); };
@@ -1480,8 +1491,24 @@ async function ocrTexto(img, avance) {
     }).catch((e) => { ocrWorker = null; throw e; });
   }
   const w = await ocrWorker;
-  const { data } = await w.recognize(img);
+  const { data } = await w.recognize(await imagenParaOcr(img));
   return data.text || '';
+}
+// Con imágenes muy grandes el OCR lee mal las cifras gigantes ("Bs. 66.00" → "606.00"):
+// se lleva el ancho a ~1100 px (y se agrandan las muy chicas).
+async function imagenParaOcr(img) {
+  try {
+    const bmp = await createImageBitmap(img);
+    const f = bmp.width > 1400 ? 1100 / bmp.width : bmp.width < 600 ? 900 / bmp.width : 1;
+    if (f === 1) { bmp.close?.(); return img; }
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * f); c.height = Math.round(bmp.height * f);
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close?.();
+    return c;
+  } catch { return img; }
 }
 
 async function leerComprobante(img) {
@@ -1497,14 +1524,16 @@ async function leerComprobante(img) {
   const r = analizarComprobante(texto);
   // Claves actuales + las de la v1.11, para reconocer también lo aprendido antes
   const benef = [...clavesBeneficiario(r.beneficiario), ...await clavesV111(r.beneficiario)];
+  const origen = r.cuentaOrigen, destino = r.beneficiario?.cuenta || null;
   r.beneficiario = null;
   const prev = buscarGasto(benef) || {};
   movSheet(null, {
-    comprobante: true, tipo: 'gasto', benef,
+    comprobante: true, tipo: r.propias ? 'transferencia' : 'gasto', benef: r.propias ? [] : benef,
+    nroOrigen: origen, nroDestino: destino, cuentaDestinoId: buscarCuenta(destino),
     fecha: r.fecha, fechaDetectada: r.fechaDetectada, monto: r.monto,
     descripcion: r.glosa || prev.descripcion || '',
     texto: texto.trim().slice(0, 3000), // solo se muestra en la hoja; no se guarda
-    etiqueta: prev.etiquetaId || '', cuentaId: prev.cuentaId || null, proyectoId: prev.proyectoId || null,
+    etiqueta: r.propias ? '' : prev.etiquetaId || '', cuentaId: buscarCuenta(origen) || prev.cuentaId || null, proyectoId: r.propias ? null : prev.proyectoId || null,
   });
 }
 

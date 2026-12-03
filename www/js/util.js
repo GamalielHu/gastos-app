@@ -13,20 +13,33 @@ export const money = (n) => `${moneda}\u00a0${num(n)}`;
 export const signed = (n, tipo) => (tipo === 'gasto' ? '−' : tipo === 'ingreso' ? '+' : '') + money(Math.abs(n));
 
 // Convierte texto como "1.234,50" o "1234.5" a número.
+// Acepta punto o coma como decimal: "66.00", "66,00", "1.250,50", "1,250.50", "1.500" (miles), "Bs 66".
+// Devuelve NaN si el número está mal escrito (por ejemplo "66.00,00").
 export function parseMonto(txt) {
-  let s = String(txt ?? '').trim().replace(/\s/g, '');
+  let s = String(txt ?? '').trim().replace(/\s/g, '').replace(/^(?:bs\.?|bob)/i, '');
   if (!s) return NaN;
-  if (s.includes(',') && s.includes('.')) {
-    // el último separador es el decimal
-    if (s.lastIndexOf(',') > s.lastIndexOf('.')) s = s.replace(/\./g, '').replace(',', '.');
-    else s = s.replace(/,/g, '');
-  } else if (/^\d{1,3}(\.\d{3})+$/.test(s)) {
-    s = s.replace(/\./g, ''); // "85.000" son miles
-  } else if (s.includes(',')) {
-    s = s.replace(',', '.');
+  const neg = /^[-−]/.test(s);
+  s = s.replace(/^[-−]/, '');
+  if (!/^[\d.,]+$/.test(s) || !/\d/.test(s)) return NaN;
+  const ok = (n) => (Number.isFinite(n) ? Math.round((neg ? -n : n) * 100) / 100 : NaN);
+  const comas = (s.match(/,/g) || []).length, puntos = (s.match(/\./g) || []).length;
+  const miles = (ent, sep) => { const g = ent.split(sep); return g[0].length >= 1 && g[0].length <= 3 && g.slice(1).every((x) => x.length === 3) ? g.join('') : null; };
+  if (comas && puntos) {
+    // el último separador es el decimal; el otro solo puede ser de miles
+    const dec = s.lastIndexOf(',') > s.lastIndexOf('.') ? ',' : '.', mil = dec === ',' ? '.' : ',';
+    const [ent, frac, ...resto] = s.split(dec);
+    if (resto.length || frac.includes(mil) || frac.length > 2) return NaN;
+    const e = miles(ent, mil);
+    return e == null ? NaN : ok(Number(`${e}.${frac || 0}`));
   }
-  const n = Number(s);
-  return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN;
+  const sep = comas ? ',' : puntos ? '.' : null;
+  if (!sep) return ok(Number(s));
+  const partes = s.split(sep);
+  if (partes.length > 2) { const e = miles(s, sep); return e == null ? NaN : ok(Number(e)); } // "1.250.000"
+  const [ent, frac] = partes;
+  // "1.500" con punto y 3 cifras = mil quinientos; con coma "1,500" = 1,5
+  if (sep === '.' && frac.length === 3 && ent.length >= 1 && ent.length <= 3 && ent !== '0') return ok(Number(ent + frac));
+  return ok(Number(`${ent || 0}.${frac || 0}`));
 }
 
 const pad = (n) => String(n).padStart(2, '0');
